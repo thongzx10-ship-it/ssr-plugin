@@ -1,13 +1,13 @@
-// probe.cpp -- v2 of the SSR plugin probe. READ-ONLY: hooks nothing, changes nothing.
+// probe.cpp -- v3 of the SSR plugin probe.  Hooks nothing and draws nothing.
 //
-// What v1 taught us: the object ScriptHookV hands to the present callback is a real swap chain,
-// but it is implemented inside the GTA5 executable itself (MtlStub_IDXGISwapChain), not in a
-// dxgi/d3d11 dylib. This version accepts that, and writes ssr_probe.log with:
-//   - the swap chain / device / immediate-context method tables as "GTA5+0xOFFSET", which can be
-//     matched against the executable's symbol table to see which methods are really implemented
-//   - the back buffer description
-//   - the engine's own depth / back-buffer render-target globals (CRenderTargets::ms_*), with the
-//     first 16 words of each object, to find the ID3D11 texture inside it
+// What v2 taught us (all confirmed against the executable's symbol table):
+//   - the swap chain / device / context are MtlSwapChain / MtlDevice / MtlContext, implemented
+//     inside GTA5 with the standard D3D11 method order, so plain vtable calls are safe
+//   - the engine's render targets are rage::grcRenderTargetDX11 objects:
+//       +0x38 = the ID3D11 texture, +0x88 = its shader-resource view, +0x70/+0x72 = width/height
+// This version checks those facts at run time, reads the depth texture's description, and copies
+// the depth into a CPU-readable texture to look at real values (depth convention, is it readable
+// at Present time at all?).  Output: ssr_probe.log
 // Built as SSRProbe.shv.dylib by build.yml.
 
 #include <cstdarg>
@@ -22,9 +22,8 @@
 #endif
 
 extern "C" {
-// ScriptHookV SDK (exported by ScriptHookV.dylib)
 typedef void (*PresentCallback)(void* swapChain);
-void presentCallbackRegister(PresentCallback cb);
+void presentCallbackRegister(PresentCallback cb);   // ScriptHookV SDK, exported by ScriptHookV.dylib
 }
 
 struct GUID_ { uint32_t d1; uint16_t d2, d3; uint8_t d4[8]; };
@@ -35,6 +34,7 @@ static FILE* g_log = nullptr;
 static int   g_frame = 0;
 static uintptr_t g_exeBase = 0;                    // runtime address of the GTA5 Mach-O header
 static const uintptr_t kFileBase = 0x100000000ull; // __TEXT vmaddr of GTA5 in the file
+static const uintptr_t kMtlTexture2D_vptr = 0x102885938ull + 16;   // vtable for MtlTexture2D (+16 = object vptr)
 
 static void logf_(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 static void logf_(const char* fmt, ...)
@@ -55,34 +55,30 @@ static void open_log()
     }
 }
 
-// Reads 8 bytes without crashing if the address is bad.
-static bool safe_read_ptr(const void* addr, void** out)
+static bool safe_read(const void* addr, void* out, size_t n)
 {
 #ifdef __APPLE__
     vm_size_t got = 0;
-    kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)addr, sizeof(void*),
-                                         (vm_address_t)out, &got);
-    return kr == KERN_SUCCESS && got == sizeof(void*);
+    kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)addr, n, (vm_address_t)out, &got);
+    return kr == KERN_SUCCESS && got == n;
 #else
-    memcpy(out, addr, sizeof(void*));
+    memcpy(out, addr, n);
     return true;
 #endif
 }
+static bool safe_read_ptr(const void* addr, void** out) { return safe_read(addr, out, sizeof(void*)); }
 
 static std::string base_name(const char* p)
 {
     const char* b = p ? strrchr(p, '/') : nullptr;
     return std::string(b ? b + 1 : (p ? p : "?"));
 }
-
 static std::string owner(void* fn)
 {
     Dl_info di;
     if (fn && dladdr(fn, &di) && di.dli_fname) return base_name(di.dli_fname);
     return "?";
 }
-
-// "GTA5+0x1234" for anything that lives inside a loaded image, "-" otherwise.
 static std::string describe(void* p)
 {
     Dl_info di;
@@ -95,140 +91,166 @@ static std::string describe(void* p)
     return "-";
 }
 
-static void dump_vtable(const char* label, void** vt, int from, int to)
+// ---- raw D3D11 calls (method indices verified against the executable's symbols) ----
+typedef long     (*GetDeviceFn)(void* self, const GUID_* iid, void** out);          // IDXGISwapChain[7]
+typedef long     (*GetBufferFn)(void* self, uint32_t idx, const GUID_* iid, void** out); // [9]
+typedef void     (*GetImmCtxFn)(void* self, void** ctx);                            // ID3D11Device[40]
+typedef long     (*CreateTex2DFn)(void* dev, const uint32_t* desc, const void* init, void** out); // [5]
+typedef void     (*GetDescFn)(void* self, uint32_t* desc);                          // Texture2D[10], view[8]
+typedef void     (*ViewGetResFn)(void* view, void** res);                           // view[7]
+typedef void     (*CopyResFn)(void* ctx, void* dst, void* src);                     // ctx[47]
+struct MapRes { void* pData; uint32_t RowPitch, DepthPitch; };
+typedef long     (*MapFn)(void* ctx, void* res, uint32_t sub, uint32_t type, uint32_t flags, MapRes* out); // [14]
+typedef void     (*UnmapFn)(void* ctx, void* res, uint32_t sub);                    // [15]
+typedef uint32_t (*ReleaseFn)(void* self);                                          // [2]
+
+static void** vtable_of(void* obj)
 {
-    for (int i = from; i <= to; ++i) {
-        void* fn = nullptr;
-        if (!vt || !safe_read_ptr(vt + i, &fn)) { logf_("    %s[%3d] unreadable", label, i); break; }
-        logf_("    %s[%3d] %p  %s", label, i, fn, describe(fn).c_str());
-    }
+    void** vt = nullptr;
+    if (!obj || !safe_read_ptr(obj, (void**)&vt)) return nullptr;
+    return vt;
+}
+static void* vslot(void* obj, int idx)
+{
+    void** vt = vtable_of(obj); void* fn = nullptr;
+    if (vt) safe_read_ptr(vt + idx, &fn);
+    return fn;
+}
+static void release(void* obj) { void* fn = vslot(obj, 2); if (fn) ((ReleaseFn)fn)(obj); }
+
+static void log_tex_desc(const char* what, const uint32_t* d)
+{
+    logf_("    %s: %ux%u mips=%u array=%u format=%u samples=%u usage=%u bind=0x%x cpu=0x%x misc=0x%x",
+          what, d[0], d[1], d[2], d[3], d[4], d[5], d[7], d[8], d[9], d[10]);
 }
 
-static void dump_global(const char* name, uintptr_t fileAddr)
+// Copies the depth texture into a staging texture and logs a grid of raw texel values.
+static void readback(void* dev, void* ctx, void* tex, const uint32_t* d)
 {
-    if (!g_exeBase) { logf_("  %s: exe base unknown", name); return; }
+    if (d[5] != 1) { logf_("    readback skipped: MSAA depth (%u samples)", d[5]); return; }
+    uint32_t sd[14]; memcpy(sd, d, sizeof sd);
+    sd[7] = 3;        // D3D11_USAGE_STAGING
+    sd[8] = 0;        // no bind flags
+    sd[9] = 0x20000;  // D3D11_CPU_ACCESS_READ
+    sd[10] = 0;
+    void* stg = nullptr;
+    void* createTex = vslot(dev, 5);
+    long hr = createTex ? ((CreateTex2DFn)createTex)(dev, sd, nullptr, &stg) : -1;
+    logf_("    CreateTexture2D(staging) hr=0x%lx tex=%p", hr, stg);
+    if (hr < 0 || !stg) return;
+
+    void* copyRes = vslot(ctx, 47);
+    if (copyRes) ((CopyResFn)copyRes)(ctx, stg, tex);
+    logf_("    CopyResource done");
+
+    MapRes m = {nullptr, 0, 0};
+    void* mapFn = vslot(ctx, 14);
+    hr = mapFn ? ((MapFn)mapFn)(ctx, stg, 0, 1 /*D3D11_MAP_READ*/, 0, &m) : -1;
+    logf_("    Map hr=0x%lx pData=%p rowPitch=%u", hr, m.pData, m.RowPitch);
+    if (hr >= 0 && m.pData) {
+        uint32_t bpt = (d[4] == 20 || d[4] == 19) ? 8 : 4;   // R32G8X24 formats are 8 bytes per texel
+        logf_("    depth samples (raw first 32 bits of each texel; x = 10%%..90%% across, y = 10%%..90%% down):");
+        for (int yi = 1; yi <= 9; yi += 2) {
+            char line[512]; int n = 0;
+            uint32_t y = d[1] * yi / 10;
+            for (int xi = 1; xi <= 9; xi += 2) {
+                uint32_t x = d[0] * xi / 10;
+                uint32_t raw = 0;
+                if (!safe_read((const char*)m.pData + (size_t)y * m.RowPitch + (size_t)x * bpt, &raw, 4)) raw = 0xdeadbeef;
+                float f; memcpy(&f, &raw, 4);
+                n += snprintf(line + n, sizeof line - n, " %08x(%.5g)", raw, f);
+            }
+            logf_("      y=%3u%%:%s", yi * 10, line);
+        }
+        void* unmap = vslot(ctx, 15);
+        if (unmap) ((UnmapFn)unmap)(ctx, stg, 0);
+    }
+    release(stg);
+}
+
+// Looks at one rage::grcRenderTargetDX11 global.
+static void analyze_rt(const char* name, uintptr_t fileAddr, void* dev, void* ctx, bool doReadback)
+{
     void** slot = (void**)(g_exeBase + (fileAddr - kFileBase));
     void* obj = nullptr;
-    if (!safe_read_ptr(slot, &obj)) { logf_("  %s: slot %p unreadable", name, (void*)slot); return; }
-    logf_("  %s: slot=%p value=%p", name, (void*)slot, obj);
-    if (!obj) return;
-    for (int i = 0; i < 16; ++i) {
-        void* q = nullptr;
-        if (!safe_read_ptr((char*)obj + 8 * i, &q)) { logf_("    +0x%02x unreadable", 8 * i); break; }
-        logf_("    +0x%02x %p  %s", 8 * i, q, describe(q).c_str());
+    if (!safe_read_ptr(slot, &obj) || !obj) { logf_("  %s: null", name); return; }
+
+    uint64_t wh = 0; safe_read((char*)obj + 0x70, &wh, 8);
+    void* tex = nullptr;  safe_read_ptr((char*)obj + 0x38, &tex);
+    void* view = nullptr; safe_read_ptr((char*)obj + 0x88, &view);
+    logf_("  %s: obj=%p  %ux%u  texture=%p  view=%p", name, obj, (unsigned)(wh & 0xffff), (unsigned)((wh >> 16) & 0xffff), tex, view);
+
+    uint32_t td[14] = {0};
+    bool texOk = false;
+    if (tex) {
+        void** vt = vtable_of(tex);
+        texOk = (uintptr_t)vt == g_exeBase + (kMtlTexture2D_vptr - kFileBase);
+        logf_("    texture vptr=%p (%s) -> %s", (void*)vt, describe((void*)vt).c_str(),
+              texOk ? "is MtlTexture2D" : "NOT MtlTexture2D");
+        if (texOk) {
+            void* getDesc = vslot(tex, 10);
+            if (getDesc) { ((GetDescFn)getDesc)(tex, td); log_tex_desc("texture", td); }
+        }
     }
-}
-
-static void page_protection(void* addr)
-{
-#ifdef __APPLE__
-    vm_address_t a = (vm_address_t)addr;
-    vm_size_t size = 0;
-    vm_region_basic_info_data_64_t info;
-    mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
-    mach_port_t obj;
-    kern_return_t kr = vm_region_64(mach_task_self(), &a, &size, VM_REGION_BASIC_INFO_64,
-                                    (vm_region_info_t)&info, &cnt, &obj);
-    if (kr == KERN_SUCCESS)
-        logf_("  vtable page: protection=%c%c%c max=%c%c%c",
-              (info.protection & VM_PROT_READ) ? 'r' : '-', (info.protection & VM_PROT_WRITE) ? 'w' : '-',
-              (info.protection & VM_PROT_EXECUTE) ? 'x' : '-',
-              (info.max_protection & VM_PROT_READ) ? 'r' : '-', (info.max_protection & VM_PROT_WRITE) ? 'w' : '-',
-              (info.max_protection & VM_PROT_EXECUTE) ? 'x' : '-');
-    else
-        logf_("  vtable page: vm_region failed %d", kr);
-#else
-    (void)addr;
-#endif
-}
-
-typedef long (*GetDeviceFn)(void* self, const GUID_* iid, void** out);
-typedef void (*GetImmCtxFn)(void* self, void** ctx);
-typedef long (*GetBufferFn)(void* self, uint32_t idx, const GUID_* iid, void** out);
-typedef void (*GetDescFn)(void* self, uint32_t* desc14);
-typedef uint32_t (*ReleaseFn)(void* self);
-
-static void release(void* obj)
-{
-    void** vt; if (obj && safe_read_ptr(obj, (void**)&vt)) ((ReleaseFn)vt[2])(obj);
-}
-
-static void probe_globals()
-{
-    logf_("== engine render-target globals (frame %d)", g_frame);
-    // file addresses from the GTA5 symbol table: CRenderTargets::ms_*
-    dump_global("ms_DepthBuffer",          0x102ced698);
-    dump_global("ms_DepthBufferCopy",      0x102ced6a0);
-    dump_global("ms_DepthBuffer_Resolved", 0x102dbab50);
-    dump_global("ms_BackBuffer",           0x102dbaa78);
-    dump_global("ms_BackBufferCopy",       0x102dbab10);
-    dump_global("ms_BackBuffer_Resolved",  0x102dbab48);
+    if (view) {
+        void** vvt = vtable_of(view);
+        std::string vo = describe((void*)vvt);
+        logf_("    view vptr=%p (%s)", (void*)vvt, vo.c_str());
+        if (vo.find("GTA5") != std::string::npos) {
+            void* res = nullptr;
+            void* getRes = vslot(view, 7);
+            if (getRes) ((ViewGetResFn)getRes)(view, &res);
+            logf_("    view->GetResource = %p (%s the texture above)", res, res == tex ? "SAME as" : "different from");
+            if (res) release(res);
+            uint32_t vd[16] = {0};
+            void* getDesc = vslot(view, 8);
+            if (getDesc) {
+                ((GetDescFn)getDesc)(view, vd);
+                logf_("    view desc: format=%u dimension=%u  w2=%u w3=%u w4=%u", vd[0], vd[1], vd[2], vd[3], vd[4]);
+            }
+        }
+    }
+    if (doReadback && texOk) readback(dev, ctx, tex, td);
 }
 
 static void probe(void* sc)
 {
     logf_("== frame %d  swapChain=%p", g_frame, sc);
-
-    void** scVt = nullptr;
-    if (!sc || !safe_read_ptr(sc, (void**)&scVt) || !scVt) { logf_("  swapChain not readable, stopping"); return; }
-
+    void** scVt = vtable_of(sc);
     void* getDevice = nullptr; void* getBuffer = nullptr;
-    safe_read_ptr(scVt + 7, &getDevice);
-    safe_read_ptr(scVt + 9, &getBuffer);
+    if (scVt) { safe_read_ptr(scVt + 7, &getDevice); safe_read_ptr(scVt + 9, &getBuffer); }
     std::string o = owner(getDevice);
-    logf_("  swapchain vtable=%p  GetDevice owner=%s", (void*)scVt, o.c_str());
+    if (o.find("GTA5") == std::string::npos) { logf_("  swap chain is not in GTA5 (%s), stopping", o.c_str()); return; }
 
-    bool known = o.find("GTA5") != std::string::npos || o.find("dxgi") != std::string::npos ||
-                 o.find("d3d11") != std::string::npos || o.find("winemetal") != std::string::npos;
-    if (!known) { logf_("  unknown owner, stopping"); return; }
-
-    if (o.find("GTA5") != std::string::npos) {
-        Dl_info di;
-        if (dladdr(getDevice, &di) && di.dli_fbase) {
-            g_exeBase = (uintptr_t)di.dli_fbase;
-            logf_("  GTA5 header at %p (slide 0x%lx)", di.dli_fbase, (unsigned long)(g_exeBase - kFileBase));
-        }
-    }
-
-    logf_("  IDXGISwapChain methods:");
-    dump_vtable("sc", scVt, 0, 17);
-    page_protection((void*)scVt);
+    Dl_info di;
+    if (dladdr(getDevice, &di) && di.dli_fbase) g_exeBase = (uintptr_t)di.dli_fbase;
+    logf_("  GTA5 header at %p (slide 0x%lx)", (void*)g_exeBase, (unsigned long)(g_exeBase - kFileBase));
 
     void* dev = nullptr;
     long hr = ((GetDeviceFn)getDevice)(sc, &IID_ID3D11Device, &dev);
-    logf_("  GetDevice hr=0x%lx device=%p", hr, dev);
-    if (hr < 0 || !dev) return;
-
-    void** devVt = nullptr; safe_read_ptr(dev, (void**)&devVt);
-    void* getImm = nullptr; if (devVt) safe_read_ptr(devVt + 40, &getImm);
+    void* getImm = dev ? vslot(dev, 40) : nullptr;
     void* ctx = nullptr;
     if (getImm) ((GetImmCtxFn)getImm)(dev, &ctx);
-    logf_("  GetImmediateContext -> context=%p", ctx);
-
-    if (g_frame >= 120) {
-        logf_("  ID3D11Device methods:");
-        dump_vtable("dev", devVt, 0, 42);
-        if (ctx) {
-            void** ctxVt = nullptr; safe_read_ptr(ctx, (void**)&ctxVt);
-            logf_("  ID3D11DeviceContext methods (vtable=%p):", (void*)ctxVt);
-            dump_vtable("ctx", ctxVt, 0, 120);
-            if (ctxVt) page_protection((void*)(ctxVt + 33));
-        }
-    }
-    if (ctx) release(ctx);
+    logf_("  GetDevice hr=0x%lx device=%p context=%p", hr, dev, ctx);
+    if (!dev || !ctx) { if (ctx) release(ctx); if (dev) release(dev); return; }
 
     void* bb = nullptr;
     if (((GetBufferFn)getBuffer)(sc, 0, &IID_ID3D11Texture2D, &bb) >= 0 && bb) {
-        void** bbVt = nullptr; safe_read_ptr(bb, (void**)&bbVt);
-        void* getDesc = nullptr; if (bbVt) safe_read_ptr(bbVt + 10, &getDesc);
-        if (getDesc) {
-            uint32_t d[14] = {0};
-            ((GetDescFn)getDesc)(bb, d);
-            logf_("  backbuffer %ux%u mips=%u array=%u format=%u samples=%u usage=%u bind=0x%x misc=0x%x",
-                  d[0], d[1], d[2], d[3], d[4], d[5], d[7], d[8], d[10]);
-        }
+        uint32_t d[14] = {0};
+        void* gd = vslot(bb, 10);
+        if (gd) { ((GetDescFn)gd)(bb, d); log_tex_desc("swap chain buffer 0", d); }
         release(bb);
     }
+
+    if (g_frame >= 120) {
+        logf_("  -- engine render targets --");
+        bool rb = true;   // read depth back on every full probe
+        analyze_rt("ms_DepthBuffer",     0x102ced698, dev, ctx, rb);
+        analyze_rt("ms_DepthBufferCopy", 0x102ced6a0, dev, ctx, false);
+        analyze_rt("ms_BackBuffer",      0x102dbaa78, dev, ctx, false);
+        analyze_rt("ms_BackBufferCopy",  0x102dbab10, dev, ctx, false);
+    }
+    release(ctx);
     release(dev);
     logf_("== probe done");
 }
@@ -236,8 +258,7 @@ static void probe(void* sc)
 static void onPresent(void* swapChain)
 {
     ++g_frame;
-    if (g_frame == 1 || g_frame == 120) probe(swapChain);
-    if (g_frame == 120 || g_frame == 600) probe_globals();
+    if (g_frame == 1 || g_frame == 120 || g_frame == 600) probe(swapChain);
 }
 
 extern "C" __attribute__((visibility("default")))
@@ -246,7 +267,7 @@ int DllMain(void* hModule, uint32_t reason, void* reserved)
     (void)hModule; (void)reserved;
     if (reason == 1) {   // DLL_PROCESS_ATTACH
         open_log();
-        logf_("SSRProbe v2 loaded, registering present callback");
+        logf_("SSRProbe v3 loaded, registering present callback");
         presentCallbackRegister(onPresent);
     }
     return 1;
