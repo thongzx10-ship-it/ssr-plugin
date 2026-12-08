@@ -1,10 +1,14 @@
-// probe.cpp -- Stage 1 of the SSR plugin: a READ-ONLY probe.
-// It hooks nothing and changes nothing. On frame 1 and frame 120 it writes ssr_probe.log with:
-//   - what the ScriptHookV present callback hands us (is it a real swap chain? which dylib owns it?)
-//   - the D3D11 device / immediate context behind it and which dylib their methods live in
-//   - the back buffer size/format
-//   - whether the memory page holding the context's vtable is writable (decides how Stage 2 can hook)
-// Built as SSRProbe.shv.dylib / SSRProbe.asi by build.yml.
+// probe.cpp -- v2 of the SSR plugin probe. READ-ONLY: hooks nothing, changes nothing.
+//
+// What v1 taught us: the object ScriptHookV hands to the present callback is a real swap chain,
+// but it is implemented inside the GTA5 executable itself (MtlStub_IDXGISwapChain), not in a
+// dxgi/d3d11 dylib. This version accepts that, and writes ssr_probe.log with:
+//   - the swap chain / device / immediate-context method tables as "GTA5+0xOFFSET", which can be
+//     matched against the executable's symbol table to see which methods are really implemented
+//   - the back buffer description
+//   - the engine's own depth / back-buffer render-target globals (CRenderTargets::ms_*), with the
+//     first 16 words of each object, to find the ID3D11 texture inside it
+// Built as SSRProbe.shv.dylib by build.yml.
 
 #include <cstdarg>
 #include <cstdio>
@@ -29,6 +33,8 @@ static const GUID_ IID_ID3D11Texture2D = {0x6f15aaf2, 0xd208, 0x4e89, {0x9a,0xb4
 
 static FILE* g_log = nullptr;
 static int   g_frame = 0;
+static uintptr_t g_exeBase = 0;                    // runtime address of the GTA5 Mach-O header
+static const uintptr_t kFileBase = 0x100000000ull; // __TEXT vmaddr of GTA5 in the file
 
 static void logf_(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 static void logf_(const char* fmt, ...)
@@ -63,14 +69,54 @@ static bool safe_read_ptr(const void* addr, void** out)
 #endif
 }
 
+static std::string base_name(const char* p)
+{
+    const char* b = p ? strrchr(p, '/') : nullptr;
+    return std::string(b ? b + 1 : (p ? p : "?"));
+}
+
 static std::string owner(void* fn)
 {
     Dl_info di;
-    if (fn && dladdr(fn, &di) && di.dli_fname) {
-        const char* base = strrchr(di.dli_fname, '/');
-        return std::string(base ? base + 1 : di.dli_fname);
-    }
+    if (fn && dladdr(fn, &di) && di.dli_fname) return base_name(di.dli_fname);
     return "?";
+}
+
+// "GTA5+0x1234" for anything that lives inside a loaded image, "-" otherwise.
+static std::string describe(void* p)
+{
+    Dl_info di;
+    if (p && dladdr(p, &di) && di.dli_fbase && di.dli_fname) {
+        char buf[200];
+        snprintf(buf, sizeof buf, "%s+0x%lx", base_name(di.dli_fname).c_str(),
+                 (unsigned long)((uintptr_t)p - (uintptr_t)di.dli_fbase));
+        return buf;
+    }
+    return "-";
+}
+
+static void dump_vtable(const char* label, void** vt, int from, int to)
+{
+    for (int i = from; i <= to; ++i) {
+        void* fn = nullptr;
+        if (!vt || !safe_read_ptr(vt + i, &fn)) { logf_("    %s[%3d] unreadable", label, i); break; }
+        logf_("    %s[%3d] %p  %s", label, i, fn, describe(fn).c_str());
+    }
+}
+
+static void dump_global(const char* name, uintptr_t fileAddr)
+{
+    if (!g_exeBase) { logf_("  %s: exe base unknown", name); return; }
+    void** slot = (void**)(g_exeBase + (fileAddr - kFileBase));
+    void* obj = nullptr;
+    if (!safe_read_ptr(slot, &obj)) { logf_("  %s: slot %p unreadable", name, (void*)slot); return; }
+    logf_("  %s: slot=%p value=%p", name, (void*)slot, obj);
+    if (!obj) return;
+    for (int i = 0; i < 16; ++i) {
+        void* q = nullptr;
+        if (!safe_read_ptr((char*)obj + 8 * i, &q)) { logf_("    +0x%02x unreadable", 8 * i); break; }
+        logf_("    +0x%02x %p  %s", 8 * i, q, describe(q).c_str());
+    }
 }
 
 static void page_protection(void* addr)
@@ -107,6 +153,18 @@ static void release(void* obj)
     void** vt; if (obj && safe_read_ptr(obj, (void**)&vt)) ((ReleaseFn)vt[2])(obj);
 }
 
+static void probe_globals()
+{
+    logf_("== engine render-target globals (frame %d)", g_frame);
+    // file addresses from the GTA5 symbol table: CRenderTargets::ms_*
+    dump_global("ms_DepthBuffer",          0x102ced698);
+    dump_global("ms_DepthBufferCopy",      0x102ced6a0);
+    dump_global("ms_DepthBuffer_Resolved", 0x102dbab50);
+    dump_global("ms_BackBuffer",           0x102dbaa78);
+    dump_global("ms_BackBufferCopy",       0x102dbab10);
+    dump_global("ms_BackBuffer_Resolved",  0x102dbab48);
+}
+
 static void probe(void* sc)
 {
     logf_("== frame %d  swapChain=%p", g_frame, sc);
@@ -117,15 +175,24 @@ static void probe(void* sc)
     void* getDevice = nullptr; void* getBuffer = nullptr;
     safe_read_ptr(scVt + 7, &getDevice);
     safe_read_ptr(scVt + 9, &getBuffer);
-    logf_("  swapchain vtable=%p  GetDevice=%p (%s)  GetBuffer=%p (%s)", (void*)scVt,
-          getDevice, owner(getDevice).c_str(), getBuffer, owner(getBuffer).c_str());
-
     std::string o = owner(getDevice);
-    if (o == "?" || (o.find("dxgi") == std::string::npos && o.find("d3d11") == std::string::npos &&
-                     o.find("winemetal") == std::string::npos)) {
-        logf_("  GetDevice does not live in dxgi/d3d11/winemetal -> the callback argument is not a swap chain, stopping");
-        return;
+    logf_("  swapchain vtable=%p  GetDevice owner=%s", (void*)scVt, o.c_str());
+
+    bool known = o.find("GTA5") != std::string::npos || o.find("dxgi") != std::string::npos ||
+                 o.find("d3d11") != std::string::npos || o.find("winemetal") != std::string::npos;
+    if (!known) { logf_("  unknown owner, stopping"); return; }
+
+    if (o.find("GTA5") != std::string::npos) {
+        Dl_info di;
+        if (dladdr(getDevice, &di) && di.dli_fbase) {
+            g_exeBase = (uintptr_t)di.dli_fbase;
+            logf_("  GTA5 header at %p (slide 0x%lx)", di.dli_fbase, (unsigned long)(g_exeBase - kFileBase));
+        }
     }
+
+    logf_("  IDXGISwapChain methods:");
+    dump_vtable("sc", scVt, 0, 17);
+    page_protection((void*)scVt);
 
     void* dev = nullptr;
     long hr = ((GetDeviceFn)getDevice)(sc, &IID_ID3D11Device, &dev);
@@ -136,25 +203,19 @@ static void probe(void* sc)
     void* getImm = nullptr; if (devVt) safe_read_ptr(devVt + 40, &getImm);
     void* ctx = nullptr;
     if (getImm) ((GetImmCtxFn)getImm)(dev, &ctx);
-    logf_("  GetImmediateContext=%p (%s) context=%p", getImm, owner(getImm).c_str(), ctx);
+    logf_("  GetImmediateContext -> context=%p", ctx);
 
-    if (ctx) {
-        void** ctxVt = nullptr; safe_read_ptr(ctx, (void**)&ctxVt);
-        logf_("  context vtable=%p", (void*)ctxVt);
-        // indices follow the public d3d11.h order of ID3D11DeviceContext
-        struct { const char* name; int idx; } m[] = {
-            {"PSSetShaderResources", 8}, {"PSSetShader", 9}, {"DrawIndexed", 12}, {"Draw", 13},
-            {"DrawIndexedInstanced", 20}, {"DrawInstanced", 21}, {"OMSetRenderTargets", 33},
-            {"OMSetRenderTargetsAndUAVs", 34}, {"CopySubresourceRegion", 46}, {"CopyResource", 47},
-            {"ClearRenderTargetView", 50}, {"ClearDepthStencilView", 53},
-        };
-        for (auto& e : m) {
-            void* fn = nullptr; if (ctxVt) safe_read_ptr(ctxVt + e.idx, &fn);
-            logf_("    ctx[%2d] %-26s %p (%s)", e.idx, e.name, fn, owner(fn).c_str());
+    if (g_frame >= 120) {
+        logf_("  ID3D11Device methods:");
+        dump_vtable("dev", devVt, 0, 42);
+        if (ctx) {
+            void** ctxVt = nullptr; safe_read_ptr(ctx, (void**)&ctxVt);
+            logf_("  ID3D11DeviceContext methods (vtable=%p):", (void*)ctxVt);
+            dump_vtable("ctx", ctxVt, 0, 120);
+            if (ctxVt) page_protection((void*)(ctxVt + 33));
         }
-        if (ctxVt) page_protection((void*)(ctxVt + 33));
-        release(ctx);
     }
+    if (ctx) release(ctx);
 
     void* bb = nullptr;
     if (((GetBufferFn)getBuffer)(sc, 0, &IID_ID3D11Texture2D, &bb) >= 0 && bb) {
@@ -176,6 +237,7 @@ static void onPresent(void* swapChain)
 {
     ++g_frame;
     if (g_frame == 1 || g_frame == 120) probe(swapChain);
+    if (g_frame == 120 || g_frame == 600) probe_globals();
 }
 
 extern "C" __attribute__((visibility("default")))
@@ -184,7 +246,7 @@ int DllMain(void* hModule, uint32_t reason, void* reserved)
     (void)hModule; (void)reserved;
     if (reason == 1) {   // DLL_PROCESS_ATTACH
         open_log();
-        logf_("SSRProbe loaded, registering present callback");
+        logf_("SSRProbe v2 loaded, registering present callback");
         presentCallbackRegister(onPresent);
     }
     return 1;
