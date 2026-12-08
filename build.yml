@@ -1,0 +1,40 @@
+name: build-ssr-probe
+
+on:
+  workflow_dispatch:   # run it by hand: Actions tab > build-ssr-probe > Run workflow
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Stub of ScriptHookV.dylib (only so the linker records @rpath/ScriptHookV.dylib)
+        run: |
+          cat > stub.cpp <<'EOF'
+          extern "C" { void presentCallbackRegister(void (*)(void*)) {} }
+          EOF
+          xcrun --sdk iphoneos clang++ -arch arm64 -std=c++17 -dynamiclib \
+            -miphoneos-version-min=15.0 \
+            -install_name @rpath/ScriptHookV.dylib \
+            -o libScriptHookV.dylib stub.cpp
+
+      - name: Build the plugin (arm64, iOS 15+)
+        run: |
+          xcrun --sdk iphoneos clang++ -arch arm64 -std=c++17 -O2 -dynamiclib \
+            -miphoneos-version-min=15.0 -fvisibility=hidden \
+            -install_name @rpath/SSRProbe.shv.dylib \
+            -L. -lScriptHookV \
+            -o SSRProbe.shv.dylib probe.cpp
+          cp SSRProbe.shv.dylib SSRProbe.asi
+          codesign -f -s - SSRProbe.shv.dylib SSRProbe.asi
+          file SSRProbe.shv.dylib
+          otool -L SSRProbe.shv.dylib
+          nm -gU SSRProbe.shv.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ssr-probe
+          path: |
+            SSRProbe.shv.dylib
+            SSRProbe.asi
